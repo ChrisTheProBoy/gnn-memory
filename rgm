@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""
+rgm - Reactive GNN Memory CLI Thin Client
+
+A thin wrapper that translates shell commands into localhost API requests
+targeting the FastAPI background daemon.
+
+Commands:
+  rgm watch <dir>     - Start the live background AST watcher client
+  rgm trace "..."     - Dispatch error payload to trigger GAT propagation
+  rgm save            - Trigger session synthesis (PageRank + compaction)
+  rgm health          - Check server health
+"""
+
+import sys
+import os
+import json
+import argparse
+import urllib.request
+import urllib.error
+
+
+DEFAULT_API_BASE = "http://127.0.0.1:8000"
+
+
+def api_post(endpoint: str, payload: dict, api_base: str = DEFAULT_API_BASE) -> dict:
+    """Send a POST request to the API server."""
+    url = f"{api_base}{endpoint}"
+    json_data = json.dumps(payload).encode('utf-8')
+
+    req = urllib.request.Request(
+        url,
+        data=json_data,
+        headers={'Content-Type': 'application/json'},
+        method='POST'
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=30) as response:
+            result = response.read().decode('utf-8')
+            return json.loads(result)
+    except urllib.error.HTTPError as e:
+        error_body = e.read().decode('utf-8')
+        return {"error": f"HTTP {e.code}: {error_body}"}
+    except Exception as e:
+        return {"error": f"Connection failed: {e}"}
+
+
+def api_get(endpoint: str, api_base: str = DEFAULT_API_BASE) -> dict:
+    """Send a GET request to the API server."""
+    url = f"{api_base}{endpoint}"
+
+    try:
+        with urllib.request.urlopen(url, timeout=10) as response:
+            result = response.read().decode('utf-8')
+            return json.loads(result)
+    except urllib.error.HTTPError as e:
+        error_body = e.read().decode('utf-8')
+        return {"error": f"HTTP {e.code}: {error_body}"}
+    except Exception as e:
+        return {"error": f"Connection failed: {e}"}
+
+
+def cmd_watch(args):
+    """Start the live background AST watcher."""
+    from layer1_watcher import run_watcher_continuous
+
+    watch_dir = os.path.abspath(args.directory)
+    api_url = f"{args.api_base}/api/v1/graph/update"
+
+    print(f"Starting Live Structural Watcher on: {watch_dir}")
+    print(f"API endpoint: {api_url}")
+    print("Press Ctrl+C to stop...\n")
+
+    run_watcher_continuous(watch_dir, api_url)
+
+
+def cmd_trace(args):
+    """Dispatch error payload to trigger GAT propagation."""
+    # Parse the stack trace string - expect JSON or multiline text
+    stack_trace = args.stack_trace
+
+    # Try to parse as JSON first
+    try:
+        payload = json.loads(stack_trace)
+    except json.JSONDecodeError:
+        # Treat as plain text stack trace, split by lines
+        lines = [line.strip() for line in stack_trace.strip().split('\n') if line.strip()]
+        payload = {
+            "session_id": args.session_id,
+            "error_type": args.error_type,
+            "message": args.message,
+            "triggering_file": args.triggering_file,
+            "stack_trace": lines
+        }
+
+    # Send to API
+    result = api_post("/api/v1/gnn/solve", payload, args.api_base)
+
+    if "error" in result:
+        print(f"Error: {result['error']}", file=sys.stderr)
+        sys.exit(1)
+
+    # Output the dense context for the LLM
+    if "dense_context" in result:
+        print(result["dense_context"])
+    else:
+        print(json.dumps(result, indent=2))
+
+
+def cmd_save(args):
+    """Trigger session synthesis."""
+    payload = {
+        "session_id": args.session_id,
+        "compress": args.compress,
+        "sync": args.sync,
+    }
+    if args.output:
+        payload["output_path"] = os.path.abspath(args.output)
+    if args.graph_output:
+        payload["graph_path"] = os.path.abspath(args.graph_output)
+
+    result = api_post("/api/v1/session/close", payload, args.api_base)
+
+    if "error" in result:
+        print(f"Error: {result['error']}", file=sys.stderr)
+        sys.exit(1)
+
+    print(json.dumps(result, indent=2))
+
+
+def cmd_health(args):
+    """Check server health."""
+    result = api_get("/health", args.api_base)
+
+    if "error" in result:
+        print(f"Error: {result['error']}", file=sys.stderr)
+        sys.exit(1)
+
+    print(json.dumps(result, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="rgm",
+        description="Reactive GNN Memory CLI - Thin client for the background daemon"
+    )
+    parser.add_argument("--api-base", default=DEFAULT_API_BASE,
+                        help=f"API server base URL (default: {DEFAULT_API_BASE})")
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # watch command
+    watch_parser = subparsers.add_parser("watch", help="Start the live AST watcher client")
+    watch_parser.add_argument("directory", nargs="?", default=".",
+                              help="Directory to watch (default: current)")
+    watch_parser.set_defaults(func=cmd_watch)
+
+    # trace command
+    trace_parser = subparsers.add_parser("trace", help="Trigger GNN on error stack trace")
+    trace_parser.add_argument("stack_trace", help="Stack trace string or JSON payload")
+    trace_parser.add_argument("--session-id", default="default_session",
+                              help="Session identifier")
+    trace_parser.add_argument("--error-type", default="Exception",
+                              help="Error type (e.g., ImportError, AttributeError)")
+    trace_parser.add_argument("--message", default="",
+                              help="Error message")
+    trace_parser.add_argument("--triggering-file", default="",
+                              help="File where error occurred")
+    trace_parser.set_defaults(func=cmd_trace)
+
+    # save command
+    save_parser = subparsers.add_parser("save", help="Trigger Layer 3 session synthesis and compression")
+    save_parser.add_argument("--session-id", default="default_session",
+                             help="Session identifier")
+    save_parser.add_argument("-o", "--output", help="Path to write context.md summary")
+    save_parser.add_argument("-g", "--graph-output", help="Path to write .gnn_graph.json")
+    save_parser.add_argument("-z", "--compress", action="store_true", help="Compress graph to .json.gz")
+    save_parser.add_argument("--sync", action="store_true", default=True, help="Wait for synthesis completion")
+    save_parser.add_argument("--async", dest="sync", action="store_false", help="Schedule as background task")
+    save_parser.set_defaults(func=cmd_save)
+
+    # health command
+    health_parser = subparsers.add_parser("health", help="Check server health")
+    health_parser.set_defaults(func=cmd_health)
+
+    args = parser.parse_args()
+
+    if hasattr(args, 'func'):
+        args.func(args)
+    else:
+        parser.print_help()
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

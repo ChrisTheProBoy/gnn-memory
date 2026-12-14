@@ -1,0 +1,11 @@
+{
+  "name": "gnn-memory",
+  "description": "Local codebase-graph memory for Claude Code. Watches your source tree, logs edits to .gnn_history.md, and condenses it into context.md on demand. Optional GAT inference for crash diagnostics. Nothing leaves your machine.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Chris Sunny"
+  },
+  "homepage": "https://github.com/chris-sunny/gnn-memory",
+  "license": "MIT",
+  "keywords": ["memory", "context", "codebase-graph", "local", "offline", "gnn"]
+}
